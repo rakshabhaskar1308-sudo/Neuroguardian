@@ -1,0 +1,329 @@
+# neuroguardian.py
+import streamlit as st
+import pandas as pd
+import os
+from datetime import datetime
+
+# -------------------------
+# Configuration & files
+# -------------------------
+st.set_page_config(page_title="NeuroGuardian", page_icon="🧠", layout="centered")
+
+USERS_FILE = "users.csv"              # stores username,password
+JOURNALS_FILE = "journals.csv"        # stores username,timestamp,entry
+# per-user metrics file pattern: metrics_<username>.csv
+
+# -------------------------
+# Helper: Users
+# -------------------------
+def load_users():
+    if os.path.exists(USERS_FILE):
+        return pd.read_csv(USERS_FILE)
+    return pd.DataFrame(columns=["username", "password"])
+
+def save_users(df):
+    df.to_csv(USERS_FILE, index=False)
+
+def create_user(username: str, password: str) -> bool:
+    users = load_users()
+    if username in users["username"].values:
+        return False
+    new_user = pd.DataFrame([{"username": username, "password": password}])
+    users = pd.concat([users, new_user], ignore_index=True)
+    save_users(users)
+    return True
+
+def verify_login(username: str, password: str) -> bool:
+    users = load_users()
+    if users.empty:
+        return False
+    match = users[(users["username"] == username) & (users["password"] == password)]
+    return not match.empty
+
+# -------------------------
+# Helper: Journals (persisted)
+# -------------------------
+def load_journals_all():
+    if os.path.exists(JOURNALS_FILE):
+        return pd.read_csv(JOURNALS_FILE)
+    return pd.DataFrame(columns=["username", "timestamp", "entry"])
+
+def save_journal(username: str, entry: str):
+    df = load_journals_all()
+    now = datetime.now().isoformat(timespec="seconds")
+    new_row = pd.DataFrame([{"username": username, "timestamp": now, "entry": entry}])
+    df = pd.concat([df, new_row], ignore_index=True)
+    df.to_csv(JOURNALS_FILE, index=False)
+
+def get_user_journals(username: str):
+    df = load_journals_all()
+    if df.empty:
+        return df
+    return df[df["username"] == username].sort_values("timestamp", ascending=False)
+
+# -------------------------
+# Helper: Metrics (per-user)
+# -------------------------
+def metrics_file(username: str):
+    return f"metrics_{username}.csv"
+
+def load_metrics(username: str):
+    path = metrics_file(username)
+    if os.path.exists(path):
+        df = pd.read_csv(path)
+        # ensure correct dtypes
+        if "timestamp" in df.columns:
+            df["timestamp"] = pd.to_datetime(df["timestamp"], errors="coerce")
+        return df
+    return pd.DataFrame(columns=["timestamp", "pulse", "heart_rate", "sleep_hours", "steps", "mood_label"])
+
+def save_metric(username: str, pulse: int = None, heart_rate: int = None, sleep_hours: float = None, steps: int = None, mood_label: str = None):
+    df = load_metrics(username)
+    now = datetime.now().isoformat(timespec="seconds")
+    row = {
+        "timestamp": now,
+        "pulse": pulse if pulse is not None else "",
+        "heart_rate": heart_rate if heart_rate is not None else "",
+        "sleep_hours": sleep_hours if sleep_hours is not None else "",
+        "steps": steps if steps is not None else "",
+        "mood_label": mood_label if mood_label is not None else ""
+    }
+    df = pd.concat([df, pd.DataFrame([row])], ignore_index=True)
+    df.to_csv(metrics_file(username), index=False)
+
+# -------------------------
+# Prediction heuristics
+# -------------------------
+def mood_from_pulse(pulse: int) -> str:
+    if pulse is None or pd.isna(pulse):
+        return "Unknown"
+    if pulse < 60:
+        return "Calm"
+    if pulse <= 80:
+        return "Neutral"
+    if pulse <= 100:
+        return "Alert"
+    return "Stressed"
+
+def wellness_from_pulse(pulse: int) -> str:
+    if pulse is None or pd.isna(pulse):
+        return "Unknown"
+    if pulse < 60:
+        return "Excellent"
+    if pulse <= 80:
+        return "Good"
+    if pulse <= 100:
+        return "Moderate"
+    return "Needs Attention"
+
+def manual_mood_label(hr: int, sleep: float, steps: int) -> str:
+    # simple scoring heuristic
+    score = 0
+    if sleep >= 7: score += 2
+    elif sleep >= 5: score += 1
+    if 50 <= hr <= 85: score += 2
+    elif 40 <= hr < 50 or 85 < hr <= 100: score += 1
+    if steps >= 8000: score += 2
+    elif steps >= 3000: score += 1
+    if score >= 5: return "Good"
+    if score >= 3: return "Okay"
+    return "Low"
+
+def is_emergency(pulse: int) -> bool:
+    # emergency thresholds (tunable)
+    if pulse is None or pd.isna(pulse):
+        return False
+    return pulse < 50 or pulse > 130
+
+# -------------------------
+# UI: Login / Signup (sidebar)
+# -------------------------
+def sidebar_auth():
+    st.sidebar.title("🔐 Account")
+    if "logged_in" not in st.session_state:
+        st.session_state.logged_in = False
+        st.session_state.username = ""
+
+    if st.session_state.logged_in:
+        st.sidebar.success(f"Logged in as {st.session_state.username}")
+        if st.sidebar.button("Logout"):
+            st.session_state.logged_in = False
+            st.session_state.username = ""
+            st.rerun()
+        return
+
+    mode = st.sidebar.radio("Choose", ["Login", "Sign Up"])
+    if mode == "Sign Up":
+        st.sidebar.subheader("Create new account")
+        new_user = st.sidebar.text_input("New username", key="su_user")
+        new_pass = st.sidebar.text_input("New password", type="password", key="su_pass")
+        if st.sidebar.button("Create account"):
+            if not new_user or not new_pass:
+                st.sidebar.warning("Please provide username and password.")
+            else:
+                ok = create_user(new_user.strip(), new_pass)
+                if ok:
+                    st.sidebar.success("Account created — please log in.")
+                else:
+                    st.sidebar.error("Username already exists.")
+    else:
+        st.sidebar.subheader("Log in")
+        user = st.sidebar.text_input("Username", key="li_user")
+        pwd = st.sidebar.text_input("Password", type="password", key="li_pass")
+        if st.sidebar.button("Login"):
+            if verify_login(user.strip(), pwd):
+                st.session_state.logged_in = True
+                st.session_state.username = user.strip()
+                st.sidebar.success("Login successful!")
+                st.rerun()
+            else:
+                st.sidebar.error("Invalid username or password.")
+
+# -------------------------
+# UI: Dashboard (main)
+# -------------------------
+def dashboard():
+    username = st.session_state.username
+    st.title("📊 NeuroGuardian — Dashboard")
+    st.subheader(f"Welcome, {username}!")
+
+    # Row layout for quick inputs
+    st.markdown("---")
+    st.header("Quick Check — Pulse & Vitals")
+
+    col1, col2, col3 = st.columns(3)
+    with col1:
+        pulse = st.number_input("Pulse (bpm)", min_value=30, max_value=220, value=75, step=1, key="ui_pulse")
+    with col2:
+        hr = st.number_input("Heart Rate (bpm)", min_value=30, max_value=220, value=75, step=1, key="ui_hr")
+    with col3:
+        sleep = st.slider("Sleep hours (last night)", 0.0, 12.0, 7.0, step=0.5, key="ui_sleep")
+
+    col4, col5 = st.columns([2,1])
+    with col4:
+        steps = st.number_input("Steps today", min_value=0, max_value=100000, value=5000, step=100, key="ui_steps")
+    with col5:
+        if st.button("Save Vitals"):
+            # compute simple mood label and save metrics
+            mood_label = mood_from_pulse(pulse)
+            save_metric(username, pulse=int(pulse), heart_rate=int(hr), sleep_hours=float(sleep), steps=int(steps), mood_label=mood_label)
+            st.success("Vitals saved.")
+            if is_emergency(int(pulse)):
+                st.error("🚨 EMERGENCY: Abnormal pulse detected! Consider seeking immediate help.")
+    st.markdown("---")
+
+    # Prediction block using pulse
+    st.header("Prediction from Pulse")
+    if st.button("Predict mood & wellness from Pulse"):
+        mood = mood_from_pulse(pulse)
+        wellness = wellness_from_pulse(pulse)
+        st.write(f"*Mood:* {mood}")
+        st.write(f"*Wellness:* {wellness}")
+        if is_emergency(int(pulse)):
+            st.error("🚨 EMERGENCY: Pulse suggests critical state. If you're feeling unwell, call emergency services now.")
+            # placeholder for future: trigger SMS/email etc.
+        else:
+            st.info("Prediction done. Use the chart below to view history.")
+
+    st.markdown("---")
+    # Manual prediction (combined)
+    st.header("Manual Prediction (heart / sleep / steps)")
+    with st.form("manual_form"):
+        f_hr = st.number_input("Resting heart rate (bpm)", min_value=30, max_value=200, value=hr, key="m_hr")
+        f_sleep = st.slider("Sleep hours", 0.0, 12.0, value=sleep, key="m_sleep")
+        f_steps = st.number_input("Steps", min_value=0, max_value=100000, value=steps, key="m_steps")
+        sub = st.form_submit_button("Run manual prediction")
+        if sub:
+            label = manual_mood_label(int(f_hr), float(f_sleep), int(f_steps))
+            if label == "Good":
+                st.success("😊 Manual prediction: GOOD")
+            elif label == "Okay":
+                st.info("🙂 Manual prediction: OKAY")
+            else:
+                st.warning("😟 Manual prediction: LOW")
+
+    st.markdown("---")
+    # Charts / history
+    st.header("History & Trends")
+    df = load_metrics(username)
+    if df.empty:
+        st.info("No vitals saved yet. Use 'Save Vitals' to record daily metrics.")
+    else:
+        # convert timestamp
+        df["timestamp"] = pd.to_datetime(df["timestamp"], errors="coerce")
+        df_sorted = df.sort_values("timestamp")
+        # show table
+        st.subheader("Raw records (most recent first)")
+        st.dataframe(df_sorted[::-1].reset_index(drop=True))
+
+        # simple line charts
+        st.subheader("Pulse over time")
+        pulse_series = pd.Series(df_sorted["pulse"].replace("", pd.NA).dropna().astype(float).values, index=df_sorted["timestamp"].loc[df_sorted["pulse"]!=""])
+        if len(pulse_series) > 0:
+            st.line_chart(pulse_series)
+        else:
+            st.write("No pulse data points to chart.")
+
+        st.subheader("Heart rate over time")
+        hr_series = pd.Series(df_sorted["heart_rate"].replace("", pd.NA).dropna().astype(float).values, index=df_sorted["timestamp"].loc[df_sorted["heart_rate"]!=""])
+        if len(hr_series) > 0:
+            st.line_chart(hr_series)
+        else:
+            st.write("No heart rate data points to chart.")
+
+        st.subheader("Sleep hours over time")
+        sleep_series = pd.Series(df_sorted["sleep_hours"].replace("", pd.NA).dropna().astype(float).values, index=df_sorted["timestamp"].loc[df_sorted["sleep_hours"]!=""])
+        if len(sleep_series) > 0:
+            st.line_chart(sleep_series)
+        else:
+            st.write("No sleep data points to chart.")
+
+        st.subheader("Steps over time")
+        steps_series = pd.Series(df_sorted["steps"].replace("", pd.NA).dropna().astype(float).values, index=df_sorted["timestamp"].loc[df_sorted["steps"]!=""])
+        if len(steps_series) > 0:
+            st.line_chart(steps_series)
+        else:
+            st.write("No steps data points to chart.")
+
+        # download metrics CSV
+        csv = df.sort_values("timestamp", ascending=False).to_csv(index=False).encode("utf-8")
+        st.download_button(label="Download metrics CSV", data=csv, file_name=f"metrics_{username}.csv", mime="text/csv")
+
+    st.markdown("---")
+    # Journaling
+    st.header("Journaling")
+    j_entry = st.text_area("Write a journal entry (private)", height=120, key="j_entry")
+    if st.button("Save journal entry"):
+        if not j_entry.strip():
+            st.warning("Write something before saving.")
+        else:
+            save_journal(username, j_entry.strip())
+            st.success("Journal saved.")
+            st.experimental_rerun()
+
+    st.subheader("Recent journal entries")
+    jdf = get_user_journals(username)
+    if jdf.empty:
+        st.info("No journal entries yet for this user.")
+    else:
+        # show a few recent
+        for _, r in jdf.head(10).iterrows():
+            st.markdown(f"{r['timestamp']}")
+            st.write(r['entry'])
+            st.markdown("---")
+
+    st.info("Tip: If you feel an emergency state, contact local emergency services immediately.")
+
+# -------------------------
+# App main
+# -------------------------
+def main():
+    sidebar_auth()
+    if st.session_state.get("logged_in", False):
+        dashboard()
+    else:
+        st.title("Welcome to NeuroGuardian")
+        st.write("Use the sidebar to sign-up or login. After login you'll see dashboard with pulse, sleep and heart-rate tracking, journaling and alerts.")
+
+if __name__ == "__main__":
+    main()
